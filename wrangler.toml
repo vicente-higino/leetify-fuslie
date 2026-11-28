@@ -1,0 +1,8 @@
+name = "cs2-session-record"
+main = "src/index.ts"
+compatibility_date = "2026-11-27"
+
+# Set locally in .dev.vars and in production with:
+# npx wrangler secret put STEAM64_ID
+[secrets]
+required = ["STEAM64_ID"]
