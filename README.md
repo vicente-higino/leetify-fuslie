@@ -42,7 +42,7 @@ Wrangler prints the deployed `workers.dev` URL. The endpoint is:
 https://cs2-session-record.<your-account-subdomain>.workers.dev/cs2/record
 ```
 
-You can also bind a custom domain or route to this Worker in Cloudflare. The endpoint only accepts `GET /cs2/record`.
+You can also bind a custom domain or route to this Worker in Cloudflare. The Worker exposes `GET /cs2/record` and `GET /cs2/rank`.
 
 ## Fossabot
 
@@ -53,6 +53,14 @@ CS2: $(customapi https://cs2-session-record.<your-account-subdomain>.workers.dev
 ```
 
 Successful responses contain only a record such as `3W-2L-1T | +450`. If no previous session is available, the rating portion is `N/A`.
+
+Create a Fossabot custom command with trigger `!rank` and this response:
+
+```text
+$(customapi https://cs2-session-record.<your-account-subdomain>.workers.dev/cs2/rank)
+```
+
+That endpoint returns only text in the form `CS2: 12,345`. Both endpoints share the same 60-second profile cache.
 
 ## Session and cache behavior
 
@@ -69,4 +77,4 @@ npm test
 npm run typecheck
 ```
 
-Tests cover session outcome counts, the six-hour boundary, multiple sessions, rating comparison, empty and malformed history, upstream failures, concurrent misses, cache hits, and expiration.
+Tests cover session outcome counts, the six-hour boundary, multiple sessions, rating comparison, empty and malformed history, upstream failures, concurrent misses, cache hits and expiration, and the rank endpoint.

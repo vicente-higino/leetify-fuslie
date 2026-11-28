@@ -20,6 +20,11 @@ interface RecordResult {
   ratingDiff: number | null;
 }
 
+interface CachedResults {
+  record: string;
+  rank: string;
+}
+
 const SESSION_GAP_MS = 6 * 60 * 60 * 1000;
 const CACHE_SECONDS = 60;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -27,7 +32,7 @@ const LEETIFY_PROFILE_URL = "https://api-public.cs-prod.leetify.com/v3/profile";
 
 // In-flight promises coalesce concurrent misses within this Worker isolate.
 // Cloudflare Cache API entries themselves are local to a data center.
-const inFlight = new Map<string, Promise<Response>>();
+const inFlight = new Map<string, Promise<CachedResults>>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -98,63 +103,94 @@ function formatRecord(result: RecordResult): string {
 }
 
 function cacheKey(steam64Id: string): Request {
-  return new Request(`https://cs2-record-cache.invalid/record/${encodeURIComponent(steam64Id)}`);
+  return new Request(`https://cs2-record-cache.invalid/results/${encodeURIComponent(steam64Id)}`);
 }
 
-async function loadRecord(steam64Id: string): Promise<Response> {
+async function loadResults(steam64Id: string): Promise<CachedResults> {
   const key = cacheKey(steam64Id);
   const cache = (caches as CacheStorage & { default: Cache }).default;
   const cached = await cache.match(key);
-  if (cached) return cached;
+  if (cached) {
+    try {
+      const value: unknown = await cached.json();
+      if (isRecord(value) && typeof value.record === "string" && typeof value.rank === "string") {
+        return { record: value.record, rank: value.rank };
+      }
+    } catch {
+      // Ignore a malformed cache entry and refresh it from Leetify.
+    }
+  }
 
   const pending = inFlight.get(steam64Id);
-  if (pending) return pending.then((response) => response.clone());
+  if (pending) return pending;
 
   const request = (async () => {
+    const upstreamUrl = new URL(LEETIFY_PROFILE_URL);
+    upstreamUrl.searchParams.set("steam64_id", steam64Id);
+    const upstream = await fetch(upstreamUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!upstream.ok) throw new Error(`Leetify returned ${upstream.status}`);
+
+    let json: unknown;
     try {
-      const upstreamUrl = new URL(LEETIFY_PROFILE_URL);
-      upstreamUrl.searchParams.set("steam64_id", steam64Id);
-      const upstream = await fetch(upstreamUrl, {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!upstream.ok) throw new Error(`Leetify returned ${upstream.status}`);
-
-      let json: unknown;
-      try {
-        json = await upstream.json();
-      } catch {
-        throw new Error("Leetify returned invalid JSON");
-      }
-
-      const profile = parseProfile(json);
-      if (!profile) throw new Error("Leetify profile is missing required fields");
-
-      const response = new Response(formatRecord(calculateRecord(profile)), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": `public, max-age=${CACHE_SECONDS}, s-maxage=${CACHE_SECONDS}`,
-        },
-      });
-      await cache.put(key, response.clone());
-      return response;
-    } catch (error) {
-      // Keep upstream detail in server logs only; failed results are never cached.
-      console.error("CS2 record refresh failed", error);
-      return new Response("CS2 record temporarily unavailable", {
-        status: 502,
-        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      json = await upstream.json();
+    } catch {
+      throw new Error("Leetify returned invalid JSON");
     }
+
+    const profile = parseProfile(json);
+    if (!profile) throw new Error("Leetify profile is missing required fields");
+
+    const results = {
+      record: formatRecord(calculateRecord(profile)),
+      rank: `CS2: ${profile.ranks.premier.toLocaleString("en-US")}`,
+    };
+    await cache.put(key, new Response(JSON.stringify(results), {
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${CACHE_SECONDS}, s-maxage=${CACHE_SECONDS}`,
+      },
+    }));
+    return results;
   })();
 
   inFlight.set(steam64Id, request);
   try {
     return await request;
+  } catch (error) {
+    // Keep upstream detail in server logs only; failed results are never cached.
+    console.error("CS2 profile refresh failed", error);
+    throw error;
   } finally {
     inFlight.delete(steam64Id);
   }
+}
+
+async function serve(steam64Id: string, result: "record" | "rank"): Promise<Response> {
+  try {
+    const results = await loadResults(steam64Id);
+    return new Response(results[result], {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": `public, max-age=${CACHE_SECONDS}, s-maxage=${CACHE_SECONDS}`,
+      },
+    });
+  } catch {
+    return new Response("CS2 record temporarily unavailable", {
+      status: 502,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+}
+
+function unavailable(status = 503): Response {
+  return new Response("CS2 record temporarily unavailable", {
+    status,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
 }
 
 export default {
@@ -163,20 +199,16 @@ export default {
     if (request.method !== "GET") {
       return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
     }
-    if (url.pathname !== "/cs2/record") {
-      return new Response("Not found", { status: 404 });
-    }
+    const endpoint = url.pathname === "/cs2/record" ? "record" : url.pathname === "/cs2/rank" ? "rank" : null;
+    if (!endpoint) return new Response("Not found", { status: 404 });
 
     const steam64Id = env.STEAM64_ID?.trim();
     if (!steam64Id || !/^\d{17}$/.test(steam64Id)) {
       console.error("STEAM64_ID is missing or invalid");
-      return new Response("CS2 record temporarily unavailable", {
-        status: 503,
-        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      return unavailable();
     }
 
-    return loadRecord(steam64Id);
+    return serve(steam64Id, endpoint);
   },
 };
 

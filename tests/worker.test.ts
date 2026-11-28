@@ -88,7 +88,21 @@ describe("Worker endpoint and cache", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  const call = () => worker.fetch(new Request("https://worker.example/cs2/record"), { STEAM64_ID: "76561198203919867" });
+  const call = (path = "/cs2/record") => worker.fetch(new Request(`https://worker.example${path}`), { STEAM64_ID: "76561198203919867" });
+
+  it("returns the formatted current Premier rank", async () => {
+    upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([match(0, "win", 100)])), { status: 200 }));
+    const response = await call("/cs2/rank");
+    expect(await response.text()).toBe("CS2: 12,302");
+    expect(response.headers.get("Content-Type")).toContain("text/plain");
+  });
+
+  it("shares the profile cache between record and rank endpoints", async () => {
+    upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([match(0, "win", 100)])), { status: 200 }));
+    expect(await (await call("/cs2/rank")).text()).toBe("CS2: 12,302");
+    expect(await (await call("/cs2/record")).text()).toBe("1W-0L-0T | N/A");
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
+  });
 
   it("fetches once and serves the cached response until it expires", async () => {
     upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([match(0, "win", 100)])), { status: 200 }));
