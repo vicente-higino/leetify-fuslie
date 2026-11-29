@@ -193,7 +193,11 @@ describe("Worker endpoint and cache", () => {
     });
     expect(added.status).toBe(201);
     const listed = await call("/admin/api/matches", { headers });
-    expect(await listed.json()).toMatchObject({ matches: [{ id: 1, outcome: "loss", rank: 10_050 }], latestRank: 10_000 });
+    const listedBody = await listed.json();
+    expect(listedBody).toMatchObject({ matches: [{ id: 1, outcome: "loss", rank: 10_050 }], latestRank: 10_000 });
+    expect(listedBody.referenceMatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: "manual", id: 1, rank: 10_050 }),
+    ]));
     const deleted = await call("/admin/api/matches/1", { method: "DELETE", headers });
     expect(deleted.status).toBe(200);
     expect(manualRows).toHaveLength(0);
@@ -214,6 +218,8 @@ describe("Worker endpoint and cache", () => {
     expect(html).toContain("if(saving||Date.now()-lastSaveAt<700)return");
     expect(html).toContain("$('#save').disabled=true");
     expect(html).toContain("America/Sao_Paulo");
+    expect(html).toContain("Date.parse(m.finished_at)<=time");
+    expect(html).toContain("b.source==='manual'");
     expect(html).toContain('data-delta="-100"');
     expect(html).toContain('data-delta="100"');
     expect(html).toContain('data-minutes="15"');

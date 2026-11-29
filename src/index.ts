@@ -230,7 +230,7 @@ async function adminApi(request: Request, env: Env, url: URL): Promise<Response>
         matches: manual,
         latestRank: merged[0]?.rank ?? profile.premier,
         latestFinishedAt: merged[0]?.finished_at ?? null,
-        referenceMatches: merged.map(({ finished_at, rank }) => ({ finished_at, rank })),
+        referenceMatches: merged.map(({ finished_at, rank, source, id }) => ({ finished_at, rank, source, id })),
         fallbackRank: profile.premier,
       });
     } catch (error) {
@@ -303,7 +303,7 @@ function localNow(){const p=partsAt(new Date());return p.year+'-'+p.month+'-'+p.
 function saoPauloToIso(value){const m=value.match(/^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})$/);if(!m)throw Error('Choose a valid match time');const target=Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5]);let guess=target;for(let i=0;i<3;i++){const p=partsAt(new Date(guess));const asUtc=Date.UTC(+p.year,+p.month-1,+p.day,+p.hour,+p.minute);guess+=target-asUtc}return new Date(guess).toISOString()}
 $('#finished').value=localNow();
 function showStep(n){[1,2,3,4].forEach(i=>$('#step'+i).classList.toggle('hidden',i!==n));$('#message').textContent='';$('#flowMessage').textContent=''}
-function baselineAtTime(){const iso=saoPauloToIso($('#finished').value||localNow()),time=Date.parse(iso);const previous=referenceMatches.filter(m=>Date.parse(m.finished_at)<time).sort((a,b)=>Date.parse(b.finished_at)-Date.parse(a.finished_at))[0];return{iso,base:previous?previous.rank:fallbackRank}}
+function baselineAtTime(){const iso=saoPauloToIso($('#finished').value||localNow()),time=Date.parse(iso);const previous=referenceMatches.filter(m=>Date.parse(m.finished_at)<=time).sort((a,b)=>Date.parse(b.finished_at)-Date.parse(a.finished_at)||(b.source==='manual'?1:0)-(a.source==='manual'?1:0)||Number(b.id||0)-Number(a.id||0))[0];return{iso,base:previous?previous.rank:fallbackRank}}
 function setInputValue(v){const min=entryMode==='rank'?0:-5000,max=entryMode==='rank'?50000:5000;$('#change').value=String(Math.max(min,Math.min(max,Math.round(v))));renderResultingRank()}
 function resultingRankAtTime(){const{iso,base}=baselineAtTime(),raw=$('#change').value;if(raw===''||!Number.isInteger(Number(raw)))throw Error('Enter a whole number.');const entered=Number(raw);if(entryMode==='rank'){if(entered<0||entered>50000)throw Error('Rank must be between 0 and 50,000.');return{iso,base,rank:entered,delta:entered-base}}if(entered< -5000||entered>5000)throw Error('Rating change must be between −5,000 and +5,000.');return{iso,base,rank:base+entered,delta:entered}}
 function setEntryMode(mode){let current;try{current=resultingRankAtTime()}catch{const{base}=baselineAtTime();current={base,rank:base+Number($('#change').value||0),delta:Number($('#change').value||0)}}entryMode=mode;$('#modeDelta').setAttribute('aria-pressed',String(mode==='delta'));$('#modeRank').setAttribute('aria-pressed',String(mode==='rank'));$('#change').min=mode==='rank'?'0':'-5000';$('#change').max=mode==='rank'?'50000':'5000';$('#change').setAttribute('aria-label',mode==='rank'?'Premier rank':'Premier rating change');$('#changeLabel').textContent=mode==='rank'?'Premier rank':'Rating gained or lost';$('#change').value=String(mode==='rank'?current.rank:current.delta);renderResultingRank()}
