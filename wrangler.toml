@@ -5,4 +5,18 @@ compatibility_date = "2026-11-27"
 # Set locally in .dev.vars and in production with:
 # npx wrangler secret put STEAM64_ID
 [secrets]
-required = ["STEAM64_ID"]
+required = ["STEAM64_ID", "ADMIN_TOKEN"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cs"
+database_id = "ef9c0566-7517-4c58-b3bc-2baa2982d0c8"
+migrations_dir = "migrations"
+
+[previews]
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "cs2-session-record-preview"
+database_id = "bb8b06ad-c218-4730-afb1-fe62bbbf6773"
+migrations_dir = "migrations"

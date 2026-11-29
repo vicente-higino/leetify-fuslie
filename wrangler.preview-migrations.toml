@@ -1,0 +1,5 @@
+[[d1_databases]]
+binding = "DB"
+database_name = "cs2-session-record-preview"
+database_id = "bb8b06ad-c218-4730-afb1-fe62bbbf6773"
+migrations_dir = "migrations"
