@@ -21,6 +21,11 @@ interface ManualMatch {
   finished_at: string;
   outcome: Outcome;
   rank: number;
+  leetify_match_id: string | null;
+}
+interface Reconciliation {
+  matches: Match[];
+  links: Array<{ manualId: number; leetifyMatchId: string }>;
 }
 interface RecordResult {
   wins: number;
@@ -34,7 +39,7 @@ interface CachedProfile {
 }
 
 const SESSION_GAP_MS = 6 * 60 * 60 * 1000;
-const DEDUPE_WINDOW_MS = 2 * 60 * 1000;
+const RECONCILE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const CACHE_SECONDS = 60;
 const FETCH_TIMEOUT_MS = 8_000;
 const LEETIFY_PROFILE_URL = "https://api-public.cs-prod.leetify.com/v3/profile";
@@ -67,19 +72,51 @@ function parseProfile(value: unknown): LeetifyProfile | null {
   return { ranks: { premier }, recent_matches: matches };
 }
 
-function mergeMatches(apiMatches: Match[], manualMatches: ManualMatch[]): Match[] {
-  const merged: Match[] = apiMatches.map((match) => ({ ...match, source: "leetify" }));
-  const sortedManual = [...manualMatches].sort((a, b) => Date.parse(b.finished_at) - Date.parse(a.finished_at));
+function reconcileMatches(apiMatches: Match[], manualMatches: ManualMatch[]): Reconciliation {
+  const apiById = new Map(apiMatches
+    .filter((match): match is Match & { id: string } => typeof match.id === "string")
+    .map((match) => [match.id, match]));
+  const reservedApiIds = new Set(manualMatches
+    .map((manual) => manual.leetify_match_id)
+    .filter((id): id is string => id !== null));
+  const links: Reconciliation["links"] = [];
+  const candidatePairs: Array<{ manual: ManualMatch; api: Match & { id: string }; distance: number }> = [];
 
-  for (const manual of sortedManual) {
-    const duplicate = merged.some((existing) =>
-      existing.outcome === manual.outcome &&
-      Math.abs(Date.parse(existing.finished_at) - Date.parse(manual.finished_at)) <= DEDUPE_WINDOW_MS
-    );
-    if (!duplicate) merged.push({ ...manual, source: "manual" });
+  for (const manual of manualMatches) {
+    if (manual.leetify_match_id) continue;
+    for (const api of apiById.values()) {
+      if (reservedApiIds.has(api.id) || api.outcome !== manual.outcome || api.rank !== manual.rank) continue;
+      const distance = Math.abs(Date.parse(api.finished_at) - Date.parse(manual.finished_at));
+      if (distance <= RECONCILE_WINDOW_MS) candidatePairs.push({ manual, api, distance });
+    }
   }
 
-  return merged.sort((a, b) => Date.parse(b.finished_at) - Date.parse(a.finished_at));
+  candidatePairs.sort((a, b) => a.distance - b.distance ||
+    Date.parse(b.api.finished_at) - Date.parse(a.api.finished_at) || a.manual.id - b.manual.id);
+  const claimedManualIds = new Set<number>();
+  for (const pair of candidatePairs) {
+    if (claimedManualIds.has(pair.manual.id) || reservedApiIds.has(pair.api.id)) continue;
+    claimedManualIds.add(pair.manual.id);
+    reservedApiIds.add(pair.api.id);
+    links.push({ manualId: pair.manual.id, leetifyMatchId: pair.api.id });
+  }
+
+  const representedManualIds = new Set<number>([
+    ...manualMatches.filter((manual) => manual.leetify_match_id && apiById.has(manual.leetify_match_id)).map((manual) => manual.id),
+    ...claimedManualIds,
+  ]);
+  const matches: Match[] = [
+    ...apiMatches.map((match) => ({ ...match, source: "leetify" as const })),
+    ...manualMatches
+      .filter((manual) => !representedManualIds.has(manual.id))
+      .map((manual) => ({ ...manual, source: "manual" as const })),
+  ];
+  matches.sort((a, b) => Date.parse(b.finished_at) - Date.parse(a.finished_at));
+  return { matches, links };
+}
+
+function mergeMatches(apiMatches: Match[], manualMatches: ManualMatch[]): Match[] {
+  return reconcileMatches(apiMatches, manualMatches).matches;
 }
 
 function calculateRecord(premier: number, matches: Match[]): RecordResult {
@@ -176,7 +213,7 @@ async function loadProfile(steam64Id: string): Promise<CachedProfile> {
 async function getManualMatches(db: D1Database): Promise<ManualMatch[]> {
   const session = db.withSession("first-primary");
   const result = await session.prepare(
-    "SELECT id, finished_at, outcome, rank FROM manual_matches ORDER BY finished_at DESC, id DESC",
+    "SELECT id, finished_at, outcome, rank, leetify_match_id FROM manual_matches ORDER BY finished_at DESC, id DESC",
   ).all<ManualMatch>();
   return result.results ?? [];
 }
@@ -186,7 +223,24 @@ async function currentMatches(env: Env): Promise<{ profile: CachedProfile; manua
     loadProfile(env.STEAM64_ID.trim()),
     getManualMatches(env.DB),
   ]);
-  return { profile, manual, merged: mergeMatches(profile.matches, manual) };
+  const reconciliation = reconcileMatches(profile.matches, manual);
+  if (reconciliation.links.length) {
+    try {
+      const session = env.DB.withSession("first-primary");
+      for (const link of reconciliation.links) {
+        await session.prepare(
+          "UPDATE manual_matches SET leetify_match_id = ? WHERE id = ? AND leetify_match_id IS NULL",
+        ).bind(link.leetifyMatchId, link.manualId).run();
+      }
+      for (const link of reconciliation.links) {
+        const row = manual.find((match) => match.id === link.manualId);
+        if (row) row.leetify_match_id = link.leetifyMatchId;
+      }
+    } catch (error) {
+      console.error("Could not persist Leetify match links", error);
+    }
+  }
+  return { profile, manual, merged: reconciliation.matches };
 }
 
 function textResponse(body: string, status = 200, cacheControl = "no-store"): Response {
@@ -263,6 +317,19 @@ async function adminApi(request: Request, env: Env, url: URL): Promise<Response>
     }
   }
 
+  if (request.method === "DELETE" && url.pathname === "/admin/api/matches/matched") {
+    try {
+      const session = env.DB.withSession("first-primary");
+      const result = await session.prepare(
+        "DELETE FROM manual_matches WHERE leetify_match_id IS NOT NULL",
+      ).run();
+      return jsonResponse({ ok: true, deleted: result.meta.changes });
+    } catch (error) {
+      console.error("Could not delete matched manual matches", error);
+      return jsonResponse({ error: "Unable to delete matched matches" }, 500);
+    }
+  }
+
   if (request.method === "DELETE" && idMatch) {
     try {
       const session = env.DB.withSession("first-primary");
@@ -293,7 +360,7 @@ const ADMIN_HTML = `<!doctype html>
 <div class="navrow"><button id="back3" class="nav">Back</button><button id="next3" class="save">Review</button></div></section>
 <section id="step4" class="panel hidden"><div class="muted">Step 4 of 4 · Confirm this match before saving</div><div id="summary"></div>
 <div class="navrow"><button id="back4" class="nav">Edit time</button><button id="save" class="save">Confirm and save</button></div><div id="message" class="msg" role="status"></div></section>
-<div id="flowMessage" class="msg" role="status"></div><section class="panel"><h2>Manual matches</h2><div id="matches" class="muted">Enter admin token to load.</div></section>
+<div id="flowMessage" class="msg" role="status"></div><section class="panel"><h2>Manual matches</h2><button id="deleteMatched" class="delete" disabled>Delete all matches matched with Leetify</button><div id="matches" class="muted">Enter admin token to load.</div></section>
 <section class="panel"><label for="token">Admin token</label><input id="token" class="time" type="password" autocomplete="current-password" placeholder="Enter once per browser session"><button id="connect" class="save">Connect</button><div id="authMessage" class="msg" role="status"></div></section>
 <script>
 const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));let outcome=null,entryMode='delta',token=sessionStorage.getItem('cs2-admin-token')||'',saving=false,lastSaveAt=0,referenceMatches=[],fallbackRank=0;
@@ -317,7 +384,8 @@ $('#change').addEventListener('change',()=>setInputValue($('#change').value===''
 $$('.outcome').forEach(b=>b.addEventListener('click',()=>{outcome=b.dataset.outcome;$$('.outcome').forEach(x=>x.setAttribute('aria-pressed',String(x===b)))}));
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json',...(options.headers||{})}});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'Request failed');return data}
 function timeLabel(iso){return new Intl.DateTimeFormat(undefined,{timeZone:'America/Sao_Paulo',dateStyle:'medium',timeStyle:'short'}).format(new Date(iso))}
-async function refresh(){const data=await api('/admin/api/matches');referenceMatches=data.referenceMatches||[];fallbackRank=Number(data.fallbackRank||data.latestRank||0);renderResultingRank();const box=$('#matches');box.replaceChildren();if(!data.matches.length){box.textContent='No manual matches yet.';return}for(const m of data.matches){const row=document.createElement('div');row.className='match';const info=document.createElement('span');info.textContent=m.outcome.toUpperCase()+' · '+timeLabel(m.finished_at)+' · '+Number(m.rank).toLocaleString('en-US');const del=document.createElement('button');del.className='delete';del.textContent='Delete';del.addEventListener('click',async()=>{if(!confirm('Delete this manual match?'))return;try{await api('/admin/api/matches/'+m.id,{method:'DELETE'});await refresh()}catch(e){$('#authMessage').textContent=e.message}});row.append(info,del);box.append(row)}}
+async function refresh(){const data=await api('/admin/api/matches');referenceMatches=data.referenceMatches||[];fallbackRank=Number(data.fallbackRank||data.latestRank||0);renderResultingRank();const box=$('#matches');box.replaceChildren();const matchedCount=data.matches.filter(m=>m.leetify_match_id).length;$('#deleteMatched').disabled=matchedCount===0;if(!data.matches.length){box.textContent='No manual matches yet.';return}for(const m of data.matches){const row=document.createElement('div');row.className='match';const info=document.createElement('span');info.textContent=m.outcome.toUpperCase()+' · '+timeLabel(m.finished_at)+' · '+Number(m.rank).toLocaleString('en-US')+(m.leetify_match_id?' · Matched with Leetify':'');const del=document.createElement('button');del.className='delete';del.textContent='Delete';del.addEventListener('click',async()=>{if(!confirm('Delete this manual match?'))return;try{await api('/admin/api/matches/'+m.id,{method:'DELETE'});await refresh()}catch(e){$('#authMessage').textContent=e.message}});row.append(info,del);box.append(row)}}
+$('#deleteMatched').addEventListener('click',async()=>{if(!confirm('Delete all manual matches that have been matched with Leetify? This cannot be undone.'))return;const button=$('#deleteMatched');button.disabled=true;try{const result=await api('/admin/api/matches/matched',{method:'DELETE'});$('#authMessage').textContent='Deleted '+result.deleted+' matched manual match(es).';await refresh()}catch(e){$('#authMessage').textContent=e.message;await refresh()}});
 $('#connect').addEventListener('click',async()=>{token=$('#token').value.trim();if(!token){$('#authMessage').textContent='Enter the admin token.';return}sessionStorage.setItem('cs2-admin-token',token);try{await refresh();$('#step1').classList.remove('hidden');$('#authMessage').textContent='Connected.'}catch(e){$('#authMessage').textContent=e.message}});
 function chooseTime(minutes){const p=partsAt(new Date(Date.now()-minutes*60000));$('#finished').value=p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute;$$('.choice').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.minutes)===minutes)));$('#finished').classList.add('hidden');$('#timeLabel').classList.add('hidden');renderResultingRank()}
 $$('.choice').forEach(b=>b.addEventListener('click',()=>chooseTime(Number(b.dataset.minutes))));
@@ -355,8 +423,8 @@ export default {
     try {
       const { profile, merged } = await currentMatches(env);
       if (endpoint === "rank") return textResponse(merged[0] ? `CS2: ${merged[0].rank.toLocaleString("en-US")}` : "CS2: N/A");
-      const currentRating = merged[0]?.rank ?? profile.premier;
-      return textResponse(formatRecord(calculateRecord(currentRating, merged)));
+      const latestRank = merged[0]?.rank ?? profile.premier;
+      return textResponse(formatRecord(calculateRecord(latestRank, merged)));
     } catch (error) {
       console.error("CS2 result refresh failed", error);
       return textResponse("CS2 record temporarily unavailable", 502);
@@ -364,4 +432,4 @@ export default {
   },
 };
 
-export { calculateRecord, formatRecord, mergeMatches, parseProfile };
+export { calculateRecord, formatRecord, mergeMatches, parseProfile, reconcileMatches };

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import worker, { calculateRecord, formatRecord, mergeMatches, parseProfile } from "../src/index";
+import worker, { calculateRecord, formatRecord, mergeMatches, parseProfile, reconcileMatches } from "../src/index";
 
 const HOUR = 60 * 60 * 1000;
 const base = Date.parse("2026-11-05T12:00:00.000Z");
@@ -75,10 +75,10 @@ describe("session record calculation", () => {
   });
 
   it("merges newest first and prefers Leetify for a duplicate match", () => {
-    const api = [{ ...match(1, "win", 120), source: "leetify" as const }];
+    const api = [{ id: "api-1", ...match(1, "win", 120), source: "leetify" as const }];
     const manual = [
-      { id: 1, ...match(0.99, "win", 999) },
-      { id: 2, ...match(0, "loss", 130) },
+      { id: 1, ...match(0.99, "win", 120), leetify_match_id: null },
+      { id: 2, ...match(0, "loss", 130), leetify_match_id: null },
     ];
     const merged = mergeMatches(api, manual);
     expect(merged.map((m) => [m.outcome, m.rank, m.source])).toEqual([
@@ -86,12 +86,41 @@ describe("session record calculation", () => {
       ["win", 120, "leetify"],
     ]);
   });
+  it("links delayed matches once, within a 24-hour window and on exact result/rank", () => {
+    const api = [{ id: "api-1", ...match(0, "win", 12_000) }];
+    const delayed = [{ id: 1, ...match(3, "win", 12_000), leetify_match_id: null }];
+    const linked = reconcileMatches(api, delayed);
+    expect(linked.matches).toHaveLength(1);
+    expect(linked.links).toEqual([{ manualId: 1, leetifyMatchId: "api-1" }]);
+    expect(reconcileMatches(api, [{ id: 1, ...match(24, "win", 12_000), leetify_match_id: null }]).links).toHaveLength(1);
+    expect(reconcileMatches(api, [{ id: 1, ...match(24.001, "win", 12_000), leetify_match_id: null }]).links).toHaveLength(0);
+    expect(reconcileMatches(api, [{ id: 1, ...match(1, "win", 12_001), leetify_match_id: null }]).links).toHaveLength(0);
+    expect(reconcileMatches(api, [{ id: 1, ...match(1, "loss", 12_000), leetify_match_id: null }]).links).toHaveLength(0);
+  });
+
+  it("uses closest candidates one-to-one and retains a linked manual fallback", () => {
+    const api = [
+      { id: "near", ...match(0, "win", 12_000) },
+      { id: "far", ...match(12, "win", 12_000) },
+    ];
+    const manual = [
+      { id: 1, ...match(1, "win", 12_000), leetify_match_id: null },
+      { id: 2, ...match(2, "win", 12_000), leetify_match_id: null },
+    ];
+    expect(reconcileMatches(api, manual).links).toEqual([
+      { manualId: 1, leetifyMatchId: "near" },
+      { manualId: 2, leetifyMatchId: "far" },
+    ]);
+    const linked = [{ id: 3, ...match(1, "tie", 12_100), leetify_match_id: "dropped" }];
+    expect(reconcileMatches([], linked).matches).toMatchObject([{ id: 3, source: "manual" }]);
+  });
+
 });
 
 describe("Worker endpoint and cache", () => {
   let cache: MemoryCache;
   let upstreamFetch: ReturnType<typeof vi.fn>;
-  let manualRows: Array<{ id: number; finished_at: string; outcome: "win" | "loss" | "tie"; rank: number }>;
+  let manualRows: Array<{ id: number; finished_at: string; outcome: "win" | "loss" | "tie"; rank: number; leetify_match_id: string | null }>;
   let nextId: number;
   let db: unknown;
 
@@ -109,9 +138,14 @@ describe("Worker endpoint and cache", () => {
           bind: (...values: unknown[]) => ({
             run: async () => {
               if (sql.startsWith("INSERT")) {
-                const row = { id: nextId++, finished_at: String(values[0]), outcome: values[1] as "win" | "loss" | "tie", rank: Number(values[2]) };
+                const row = { id: nextId++, finished_at: String(values[0]), outcome: values[1] as "win" | "loss" | "tie", rank: Number(values[2]), leetify_match_id: null };
                 manualRows.push(row);
                 return { meta: { last_row_id: row.id, changes: 1 } };
+              }
+              if (sql.startsWith("UPDATE")) {
+                const row = manualRows.find((item) => item.id === Number(values[1]) && item.leetify_match_id === null);
+                if (row) row.leetify_match_id = String(values[0]);
+                return { meta: { last_row_id: 0, changes: row ? 1 : 0 } };
               }
               if (sql.startsWith("DELETE")) {
                 const before = manualRows.length;
@@ -177,6 +211,16 @@ describe("Worker endpoint and cache", () => {
     expect(await (await call("/cs2/record")).text()).toBe("1W-1L-0T | N/A");
   });
 
+  it("persists a discovered link across requests and returns one match", async () => {
+    const apiMatch = { id: "delayed-1", ...match(0, "win", 10_000) };
+    upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([apiMatch])), { status: 200 }));
+    manualRows.push({ id: 1, ...match(3, "win", 10_000), leetify_match_id: null });
+    expect(await (await call()).text()).toBe("1W-0L-0T | N/A");
+    expect(manualRows[0].leetify_match_id).toBe("delayed-1");
+    expect(await (await call()).text()).toBe("1W-0L-0T | N/A");
+    expect(upstreamFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("uses N/A when there are no matches", async () => {
     upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([])), { status: 200 }));
     expect(await (await call("/cs2/rank")).text()).toBe("CS2: N/A");
@@ -225,6 +269,7 @@ describe("Worker endpoint and cache", () => {
     expect(html).toContain('data-minutes="15"');
     expect(html).toContain("rating change");
     expect(html).toContain("referenceMatches=data.referenceMatches||[]");
+    expect(html).toContain("Matched with Leetify");
   });
 
   it("reflects manual edits immediately while Leetify profile stays cached", async () => {
@@ -235,7 +280,7 @@ describe("Worker endpoint and cache", () => {
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 
-  it("uses the newest manual match rank for the record rating delta", async () => {
+  it("uses the newest merged match rank, including a manual match, for the record delta", async () => {
     upstreamFetch.mockResolvedValue(new Response(JSON.stringify(profile([match(8, "loss", 11_852)])), { status: 200 }));
     manualRows.push({ id: 1, ...match(0, "win", 12_345) });
     expect(await (await call("/cs2/record")).text()).toBe("1W-0L-0T | +493");
